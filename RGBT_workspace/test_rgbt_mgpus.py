@@ -169,7 +169,8 @@ if __name__ == '__main__':
         seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home,f))]
         seq_list.sort()
     elif dataset_name == 'RGBT234':
-        seq_home = '/root/RGB_T234'
+        # Place the RGBT234 dataset here: expect folders per sequence with visible/infrared subfolders.
+        seq_home = '/root/BAT/data/RGBT234'
         seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home,f))]
         seq_list.sort()
     elif dataset_name == 'DroneT':

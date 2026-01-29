@@ -32,7 +32,7 @@ DATA:
     - 1
     SAMPLE_PER_EPOCH: 10000
 MODEL:
-  PRETRAIN_FILE: "./pretrained/OSTrack_ep0300.pth.tar"
+  PRETRAIN_FILE: "./OSTrack_ep0300.pth.tar"
   EXTRA_MERGER: False
   RETURN_INTER: False
   BACKBONE:
