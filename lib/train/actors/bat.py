@@ -79,7 +79,8 @@ class BATActor(BaseActor):
                             search=search_img,
                             ce_template_mask=box_mask_z,
                             ce_keep_rate=ce_keep_rate,
-                            return_last_attn=False)
+                            return_last_attn=False,
+                            epoch=data.get('epoch', None))
 
         return out_dict
 
@@ -111,6 +112,12 @@ class BATActor(BaseActor):
             location_loss = torch.tensor(0.0, device=l1_loss.device)
         # weighted sum
         loss = self.loss_weight['giou'] * giou_loss + self.loss_weight['l1'] * l1_loss + self.loss_weight['focal'] * location_loss
+
+        gate_reg = torch.tensor(0.0, device=l1_loss.device)
+        gate_reg_weight = float(getattr(self.cfg.TRAIN, 'GATE_REG_WEIGHT', 0.0)) if self.cfg is not None else 0.0
+        if gate_reg_weight > 0 and isinstance(pred_dict, dict) and ('gate_reg' in pred_dict):
+            gate_reg = pred_dict['gate_reg']
+            loss = loss + gate_reg_weight * gate_reg
         if return_status:
             # status for log
             mean_iou = iou.detach().mean()
@@ -118,7 +125,12 @@ class BATActor(BaseActor):
                       "Loss/giou": giou_loss.item(),
                       "Loss/l1": l1_loss.item(),
                       "Loss/location": location_loss.item(),
+                      "Loss/gate_reg": gate_reg.item(),
                       "IoU": mean_iou.item()}
+            if isinstance(pred_dict, dict) and ('gate_alpha_linear' in pred_dict):
+                status['Gate/alpha_linear'] = float(pred_dict['gate_alpha_linear'].detach().item())
+            if isinstance(pred_dict, dict) and ('gate_alpha_conv' in pred_dict):
+                status['Gate/alpha_conv'] = float(pred_dict['gate_alpha_conv'].detach().item())
             return loss, status
         else:
             return loss

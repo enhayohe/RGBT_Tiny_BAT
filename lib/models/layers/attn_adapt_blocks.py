@@ -106,17 +106,22 @@ class CEABlock(nn.Module):
         self.adap_t = Bi_direct_adapter()        
         self.adap2_t = Bi_direct_adapter()
 
-    def forward(self, x, xi, global_index_template, global_index_templatei, global_index_search, global_index_searchi, mask=None, ce_template_mask=None, keep_ratio_search=None):
+    def forward(self, x, xi, global_index_template, global_index_templatei, global_index_search, global_index_searchi,
+                mask=None, ce_template_mask=None, keep_ratio_search=None, adapter_epoch=None, gate_warmup_epochs=0):
         
         xori = x
         
-        x_attn, attn = self.attn(self.norm1(x), mask, True)   
-        x = x + self.drop_path(x_attn) + self.drop_path(self.adap_t(self.norm1(xi)))  #########-------------------------adapter
+        lens_t = global_index_template.shape[1]
+
+        x_attn, attn = self.attn(self.norm1(x), mask, True)
+        x = x + self.drop_path(x_attn) + self.drop_path(
+            self.adap_t(self.norm1(xi), lens_t=lens_t, epoch=adapter_epoch, gate_warmup_epochs=gate_warmup_epochs)
+        )
 
         xi_attn, i_attn = self.attn(self.norm1(xi), mask,True)
-        xi = xi + self.drop_path(xi_attn) + self.drop_path(self.adap_t(self.norm1(xori)))  #########-------------------------adapter
-                     
-        lens_t = global_index_template.shape[1]
+        xi = xi + self.drop_path(xi_attn) + self.drop_path(
+            self.adap_t(self.norm1(xori), lens_t=lens_t, epoch=adapter_epoch, gate_warmup_epochs=gate_warmup_epochs)
+        )
 
         removed_index_search = None
         removed_index_searchi = None
@@ -127,9 +132,13 @@ class CEABlock(nn.Module):
 
         xori = x
 
-        x = x + self.drop_path(self.mlp(self.norm2(x))) + self.drop_path(self.adap2_t(self.norm2(xi)))   ###-------adapter
+        x = x + self.drop_path(self.mlp(self.norm2(x))) + self.drop_path(
+            self.adap2_t(self.norm2(xi), lens_t=lens_t, epoch=adapter_epoch, gate_warmup_epochs=gate_warmup_epochs)
+        )
 
-        xi = xi + self.drop_path(self.mlp(self.norm2(xi))) + self.drop_path(self.adap2_t(self.norm2(xori)))   ###-------adapter
+        xi = xi + self.drop_path(self.mlp(self.norm2(xi))) + self.drop_path(
+            self.adap2_t(self.norm2(xori), lens_t=lens_t, epoch=adapter_epoch, gate_warmup_epochs=gate_warmup_epochs)
+        )
         
         return x, global_index_template, global_index_search, removed_index_search, attn, xi, global_index_templatei, global_index_searchi, removed_index_searchi, i_attn
 

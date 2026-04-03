@@ -8,7 +8,11 @@ from lib.train.data.processing_utils import sample_target
 # for debug
 import cv2
 import os
-import vot
+# VOT toolkit is only needed when running VOT evaluation; make it optional for RGB-T tests.
+try:
+    import vot
+except ImportError:
+    vot = None
 from lib.test.tracker.data_utils import PreprocessorMM
 from lib.utils.box_ops import clip_box
 from lib.utils.ce_utils import generate_mask_cond

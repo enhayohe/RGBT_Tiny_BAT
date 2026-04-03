@@ -41,7 +41,7 @@ class VisionTransformerCE(VisionTransformer):
                  num_heads=12, mlp_ratio=4., qkv_bias=True, representation_size=None, distilled=False,
                  drop_rate=0., attn_drop_rate=0., drop_path_rate=0., embed_layer=PatchEmbed, norm_layer=None,
                  act_layer=None, weight_init='', ce_loc=None, ce_keep_ratio=None, search_size=None, template_size=None,
-                 new_patch_size=None, adapter_type=None):
+                 new_patch_size=None, adapter_type=None, adapter_gate_warmup_epochs=0):
         """
         Args:
             img_size (int, tuple): input image size
@@ -105,6 +105,7 @@ class VisionTransformerCE(VisionTransformer):
         blocks = []
         ce_index = 0
         self.ce_loc = ce_loc
+        self.adapter_gate_warmup_epochs = adapter_gate_warmup_epochs
         for i in range(depth):
             ce_keep_ratio_i = 1.0
             if ce_loc is not None and i in ce_loc:
@@ -134,7 +135,7 @@ class VisionTransformerCE(VisionTransformer):
 
     def forward_features(self, z, x, mask_z=None, mask_x=None,
                          ce_template_mask=None, ce_keep_rate=None,
-                         return_last_attn=False):
+                         return_last_attn=False, epoch=None):
 
         B, H, W = x.shape[0], x.shape[2], x.shape[3]
         # rgb_img
@@ -223,7 +224,7 @@ class VisionTransformerCE(VisionTransformer):
             x, global_index_t, global_index_s, removed_index_s, attn, \
             xi, global_index_ti, global_index_si, removed_index_si, attn_i = \
                 blk(x, xi, global_index_t, global_index_ti, global_index_s, global_index_si, mask_x, ce_template_mask,
-                    ce_keep_rate)
+                    ce_keep_rate, adapter_epoch=epoch, gate_warmup_epochs=self.adapter_gate_warmup_epochs)
             #print(i, ": ", blk.keep_ratio_search)
             if self.ce_loc is not None and i in self.ce_loc:
                 removed_indexes_s.append(removed_index_s)
@@ -288,13 +289,33 @@ class VisionTransformerCE(VisionTransformer):
             "removed_indexes_s": removed_indexes_s,  # used for visualization
         }
 
+        # Collect gate stats for regularization and logging.
+        gate_penalties = []
+        gate_alphas = []
+        for blk in self.blocks:
+            if hasattr(blk, 'adap_t') and hasattr(blk, 'adap2_t'):
+                for adap in (blk.adap_t, blk.adap2_t):
+                    if hasattr(adap, 'get_gate_regularization'):
+                        gate_penalties.append(adap.get_gate_regularization())
+                    if hasattr(adap, 'get_gate_alphas'):
+                        gate_alphas.append(adap.get_gate_alphas(epoch=epoch, gate_warmup_epochs=self.adapter_gate_warmup_epochs))
+
+        if gate_penalties:
+            aux_dict['gate_reg'] = torch.stack(gate_penalties).mean()
+        if gate_alphas:
+            gate_alphas = torch.stack(gate_alphas, dim=0)
+            aux_dict['gate_alpha_linear'] = gate_alphas[:, 0].mean()
+            aux_dict['gate_alpha_conv'] = gate_alphas[:, 1].mean()
+
         return x, aux_dict
 
     def forward(self, z, x, ce_template_mask=None, ce_keep_rate=None,
                 tnc_keep_rate=None,
-                return_last_attn=False):
+                return_last_attn=False, epoch=None):
 
-        x, aux_dict = self.forward_features(z, x, ce_template_mask=ce_template_mask, ce_keep_rate=ce_keep_rate,)
+        x, aux_dict = self.forward_features(
+            z, x, ce_template_mask=ce_template_mask, ce_keep_rate=ce_keep_rate, epoch=epoch
+        )
 
         return x, aux_dict
 

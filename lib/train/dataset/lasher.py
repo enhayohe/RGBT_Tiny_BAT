@@ -22,7 +22,7 @@ class LasHeR(BaseVideoDataset):
     Download dataset from https://github.com/BUGPLEASEOUT/LasHeR
     """
 
-    def __init__(self, root=None, split='train', dtype='rgbrgb', seq_ids=None, data_fraction=None):
+    def __init__(self, root=None, split='train', dtype='rgbrgb', seq_ids=None, data_fraction=None, list_path=None, pad_len=None):
         """
         args:
             root - path to the LasHeR trainingset.
@@ -36,9 +36,11 @@ class LasHeR(BaseVideoDataset):
         assert split in ['train', 'val','all'], 'Only support all, train or val split in LasHeR, got {}'.format(split)
         super().__init__('LasHeR', root)
         self.dtype = dtype
+        self.pad_len = pad_len
+        self._frame_files_cache = {}
 
         # all folders inside the root
-        self.sequence_list = self._get_sequence_list(split)
+        self.sequence_list = self._get_sequence_list(split, list_path)
 
         # seq_id is the index of the folder inside the got10k root path
         if seq_ids is None:
@@ -58,9 +60,9 @@ class LasHeR(BaseVideoDataset):
     def has_occlusion_info(self):
         return True # w=h=0 in visible.txt and infrared.txt is occlusion/oov
 
-    def _get_sequence_list(self, split):
+    def _get_sequence_list(self, split, list_path=None):
         ltr_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..')
-        file_path = os.path.join(ltr_path, 'data_specs', 'lasher_{}.txt'.format(split))
+        file_path = list_path if list_path is not None else os.path.join(ltr_path, 'data_specs', 'lasher_{}.txt'.format(split))
         with open(file_path, 'r') as f:
             dir_list = f.read().splitlines()
         return dir_list
@@ -68,6 +70,9 @@ class LasHeR(BaseVideoDataset):
     def _read_bb_anno(self, seq_path):
         # in lasher dataset, visible.txt is same as infrared.txt
         rgb_bb_anno_file = os.path.join(seq_path, "init.txt")
+        if not os.path.exists(rgb_bb_anno_file):
+            # fallback for converted VT-Tiny-MOT-SOT where we stored visible.txt
+            rgb_bb_anno_file = os.path.join(seq_path, "visible.txt")
         # ir_bb_anno_file = os.path.join(seq_path, "infrared.txt")
         rgb_gt = pandas.read_csv(rgb_bb_anno_file, delimiter=',', header=None, dtype=np.float32, na_filter=False, low_memory=False).values
         # ir_gt = pandas.read_csv(ir_bb_anno_file, delimiter=',', header=None, dtype=np.float32, na_filter=False, low_memory=False).values
@@ -75,6 +80,27 @@ class LasHeR(BaseVideoDataset):
 
     def _get_sequence_path(self, seq_id):
         return os.path.join(self.root, self.sequence_list[seq_id])
+
+    def _get_frame_files(self, seq_path):
+        # Cache sorted frame file list so we respect missing ids/gaps
+        if seq_path in self._frame_files_cache:
+            return self._frame_files_cache[seq_path]
+
+        vis_dir = os.path.join(seq_path, 'visible')
+        files = [f for f in os.listdir(vis_dir) if f.lower().endswith('.jpg')]
+        if len(files) == 0:
+            raise FileNotFoundError(f'No visible frames found in {vis_dir}')
+
+        def _frame_id(fname):
+            stem, _ = os.path.splitext(fname)
+            try:
+                return int(stem)
+            except ValueError:
+                return stem
+
+        files_sorted = sorted(files, key=_frame_id)
+        self._frame_files_cache[seq_path] = files_sorted
+        return files_sorted
 
     def get_sequence_info(self, seq_id):
         """2022/8/10 ir and rgb have synchronous w=h=0 frame_index"""
@@ -85,9 +111,12 @@ class LasHeR(BaseVideoDataset):
         return {'bbox': bbox, 'valid': valid, 'visible': visible}
 
     def _get_frame_path(self, seq_path, frame_id):
-        # Note original filename is chaotic, we rename them
-        rgb_frame_path = os.path.join(seq_path, 'visible', '{:06d}.jpg'.format(frame_id))  # frames start from 0
-        ir_frame_path = os.path.join(seq_path, 'infrared', '{:06d}.jpg'.format(frame_id))
+        files = self._get_frame_files(seq_path)
+        if frame_id >= len(files):
+            raise IndexError(f'Frame index {frame_id} out of range for {seq_path}, total {len(files)} frames')
+        fname = files[frame_id]
+        rgb_frame_path = os.path.join(seq_path, 'visible', fname)
+        ir_frame_path = os.path.join(seq_path, 'infrared', fname)
         return (rgb_frame_path, ir_frame_path)  # jpg jpg
 
     def _get_frame(self, seq_path, frame_id):

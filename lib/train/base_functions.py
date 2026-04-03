@@ -1,3 +1,4 @@
+import os
 import torch
 from torch.utils.data.distributed import DistributedSampler
 # datasets related
@@ -29,9 +30,13 @@ def update_settings(settings, cfg):
 def names2datasets(name_list: list, settings, image_loader):
     assert isinstance(name_list, list)
     datasets = []
+    ltr_root = os.path.dirname(os.path.realpath(__file__))
+    data_specs_dir = os.path.join(ltr_root, 'data_specs')
+
     for name in name_list:
         assert name in ["LASOT", "GOT10K_vottrain", "GOT10K_votval", "GOT10K_train_full", "GOT10K_official_val", "COCO17", "VID", "TRACKINGNET",
-                        "DepthTrack_train", "DepthTrack_val", "LasHeR_all", "LasHeR_train", "LasHeR_val", "VisEvent"]
+                        "DepthTrack_train", "DepthTrack_val", "LasHeR_all", "LasHeR_train", "LasHeR_val", "VisEvent",
+                        "VT_TINY_SOT_train", "VT_TINY_SOT_test"]
         if name == "DepthTrack_train":
             datasets.append(DepthTrack(settings.env.depthtrack_dir, dtype='rgbcolormap', split='train'))
         if name == "DepthTrack_val":
@@ -42,6 +47,12 @@ def names2datasets(name_list: list, settings, image_loader):
             datasets.append(LasHeR(settings.env.lasher_dir, dtype='rgbrgb', split='train'))
         if name == "LasHeR_val":
             datasets.append(LasHeR(settings.env.lasher_dir, dtype='rgbrgb', split='val'))
+        if name == "VT_TINY_SOT_train":
+            vt_train_list = os.path.join(data_specs_dir, 'vt_tiny_sot_train.txt')
+            datasets.append(LasHeR(settings.env.vt_tiny_sot_train_dir, dtype='rgbrgb', split='train', list_path=vt_train_list, pad_len=5))
+        if name == "VT_TINY_SOT_test":
+            vt_test_list = os.path.join(data_specs_dir, 'vt_tiny_sot_test.txt')
+            datasets.append(LasHeR(settings.env.vt_tiny_sot_test_dir, dtype='rgbrgb', split='val', list_path=vt_test_list, pad_len=5))
         if name == "VisEvent":
             datasets.append(VisEvent(settings.env.visevent_dir, dtype='rgbrgb', split='train'))
         """Following is rgb dataset"""
@@ -147,8 +158,19 @@ def build_dataloaders(cfg, settings):
     train_sampler = DistributedSampler(dataset_train) if settings.local_rank != -1 else None
     shuffle = False if settings.local_rank != -1 else True
 
-    loader_train = LTRLoader('train', dataset_train, training=True, batch_size=cfg.TRAIN.BATCH_SIZE, shuffle=shuffle,
-                             num_workers=cfg.TRAIN.NUM_WORKER, drop_last=True, stack_dim=1, sampler=train_sampler)
+    loader_train = LTRLoader(
+        'train',
+        dataset_train,
+        training=True,
+        batch_size=cfg.TRAIN.BATCH_SIZE,
+        shuffle=shuffle,
+        num_workers=cfg.TRAIN.NUM_WORKER,
+        drop_last=True,
+        stack_dim=1,
+        sampler=train_sampler,
+        pin_memory=True,
+        epoch_interval=1,
+    )
 
     # Validation samplers and loaders(visevent no val split)
     if cfg.DATA.VAL.DATASETS_NAME[0] is None:
@@ -161,9 +183,18 @@ def build_dataloaders(cfg, settings):
                                             num_template_frames=settings.num_template, processing=data_processing_val,
                                             frame_sample_mode=sampler_mode, train_cls=train_cls)
         val_sampler = DistributedSampler(dataset_val) if settings.local_rank != -1 else None
-        loader_val = LTRLoader('val', dataset_val, training=False, batch_size=cfg.TRAIN.BATCH_SIZE,
-                            num_workers=cfg.TRAIN.NUM_WORKER, drop_last=True, stack_dim=1, sampler=val_sampler,
-                            epoch_interval=cfg.TRAIN.VAL_EPOCH_INTERVAL)
+        loader_val = LTRLoader(
+            'val',
+            dataset_val,
+            training=False,
+            batch_size=cfg.TRAIN.BATCH_SIZE,
+            num_workers=cfg.TRAIN.NUM_WORKER,
+            drop_last=True,
+            stack_dim=1,
+            sampler=val_sampler,
+            epoch_interval=cfg.TRAIN.VAL_EPOCH_INTERVAL,
+            pin_memory=True,
+        )
 
     return loader_train, loader_val
 
@@ -173,9 +204,17 @@ def get_optimizer_scheduler(net, cfg):
     if 'bat' in train_type:
         print("Only training adapter parameters. They are: ")
 
-        param_dicts = [
-            {"params": [p for n, p in net.named_parameters() if "adap" in n and p.requires_grad ]}
-        ]
+        gate_params = [p for n, p in net.named_parameters() if "adap" in n and "gate_logits" in n and p.requires_grad]
+        other_adap_params = [p for n, p in net.named_parameters() if "adap" in n and "gate_logits" not in n and p.requires_grad]
+        param_dicts = []
+        if other_adap_params:
+            param_dicts.append({"params": other_adap_params})
+        if gate_params:
+            param_dicts.append({
+                "params": gate_params,
+                "lr": cfg.TRAIN.LR * cfg.TRAIN.GATE_LR_MULT,
+                "weight_decay": cfg.TRAIN.GATE_WEIGHT_DECAY,
+            })
 
   
 
@@ -185,6 +224,9 @@ def get_optimizer_scheduler(net, cfg):
                 p.requires_grad = False
             else:
                 print(n)
+
+        if gate_params:
+            print(f"Gate params group: n={len(gate_params)}, lr_mult={cfg.TRAIN.GATE_LR_MULT}, wd={cfg.TRAIN.GATE_WEIGHT_DECAY}")
 
         
         total_num = sum(p.numel() for n, p in net.named_parameters())

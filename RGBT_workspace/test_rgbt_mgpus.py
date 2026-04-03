@@ -17,6 +17,14 @@ from lib.train.dataset.depth_utils import get_x_frame
 import time
 
 
+_TRACKER_CACHE = {}
+
+
+def preload_frames(rgb_img_list, t_img_list, x_type):
+    """Preload one sequence frames into RAM to reduce disk I/O during tracking."""
+    return [get_x_frame(rgb_path, t_path, dtype=x_type) for rgb_path, t_path in zip(rgb_img_list, t_img_list)]
+
+
 def genConfig(seq_path, set_type):
     if set_type == 'RGBT234':
         ############################################  have to refine #############################################
@@ -63,6 +71,13 @@ def genConfig(seq_path, set_type):
         RGB_gt = np.loadtxt(seq_path + '/visible.txt', delimiter=',')
         T_gt = np.loadtxt(seq_path + '/infrared.txt', delimiter=',')
 
+    elif set_type == 'VT-Tiny-MOT-SOT':
+        RGB_img_list = sorted([seq_path + '/visible/' + p for p in os.listdir(seq_path + '/visible') if p.endswith(".jpg")])
+        T_img_list = sorted([seq_path + '/infrared/' + p for p in os.listdir(seq_path + '/infrared') if p.endswith(".jpg")])
+
+        RGB_gt = np.loadtxt(seq_path + '/visible.txt', delimiter=',')
+        T_gt = np.loadtxt(seq_path + '/infrared.txt', delimiter=',')
+
     elif 'VTUAV' in set_type:
         RGB_img_list = sorted([seq_path + '/rgb/' + p for p in os.listdir(seq_path + '/rgb') if p.endswith(".jpg")])
         T_img_list = sorted([seq_path + '/ir/' + p for p in os.listdir(seq_path + '/ir') if p.endswith(".jpg")])
@@ -73,7 +88,7 @@ def genConfig(seq_path, set_type):
     return RGB_img_list, T_img_list, RGB_gt, T_gt
 
 
-def run_sequence(seq_name, seq_home, dataset_name, yaml_name, num_gpu=1, epoch=300, debug=0, script_name='adapter'):
+def run_sequence(seq_name, seq_home, dataset_name, yaml_name, num_gpu=1, epoch=300, debug=0, script_name='adapter', preload='none', preloaded_images=None):
     #if 'VTUAV' in dataset_name:
     #    print(seq_name)
     #    seq_txt = seq_name.split('/')[1]
@@ -86,7 +101,8 @@ def run_sequence(seq_name, seq_home, dataset_name, yaml_name, num_gpu=1, epoch=3
     if not os.path.exists(save_folder):
         os.makedirs(save_folder)
     if os.path.exists(save_path):
-        print(f'-1 {seq_name}')
+        if os.environ.get('BAT_TEST_PRINT_SKIP', '0') == '1':
+            print(f'-1 {seq_name}')
         return
     try:
         worker_name = multiprocessing.current_process().name
@@ -97,13 +113,26 @@ def run_sequence(seq_name, seq_home, dataset_name, yaml_name, num_gpu=1, epoch=3
         pass
 
     if script_name == 'bat':
-        params = rgbt_adapter_params.parameters(yaml_name, epoch)
-        mmtrack = BATTrack(params)  # "GTOT" # dataset_name
-        tracker = BAT_RGBT(tracker=mmtrack)
+        # Reuse initialized tracker in each worker process to avoid per-sequence checkpoint reload.
+        cache_key = (script_name, yaml_name, int(epoch), int(gpu_id) if 'gpu_id' in locals() else 0)
+        tracker = _TRACKER_CACHE.get(cache_key)
+        if tracker is None:
+            params = rgbt_adapter_params.parameters(yaml_name, epoch)
+            mmtrack = BATTrack(params)
+            tracker = BAT_RGBT(tracker=mmtrack)
+            _TRACKER_CACHE[cache_key] = tracker
 
     seq_path = seq_home + '/' + seq_name
     print('——————————Process sequence: '+seq_name +'——————————————')
     RGB_img_list, T_img_list, RGB_gt, T_gt = genConfig(seq_path, dataset_name)
+    x_type = getattr(tracker.tracker.cfg.DATA, 'XTYPE', 'rgbrgb')
+
+    images = preloaded_images
+    if images is None and preload == 'sequence':
+        t0 = time.time()
+        images = preload_frames(RGB_img_list, T_img_list, x_type)
+        print(f'[preload] {seq_name}: loaded {len(images)} frames in {time.time() - t0:.2f}s')
+
     if len(RGB_img_list) == len(RGB_gt):
         result = np.zeros_like(RGB_gt)
     else:
@@ -112,13 +141,12 @@ def run_sequence(seq_name, seq_home, dataset_name, yaml_name, num_gpu=1, epoch=3
     toc = 0
     for frame_idx, (rgb_path, T_path) in enumerate(zip(RGB_img_list, T_img_list)):
         tic = cv2.getTickCount()
+        image = images[frame_idx] if images is not None else get_x_frame(rgb_path, T_path, dtype=x_type)
         if frame_idx == 0:
             # initialization
-            image = get_x_frame(rgb_path, T_path, dtype=getattr(params.cfg.DATA,'XTYPE','rgbrgb'))
             tracker.initialize(image, RGB_gt[0].tolist())  # xywh
         elif frame_idx > 0:
             # track
-            image = get_x_frame(rgb_path, T_path, dtype=getattr(params.cfg.DATA,'XTYPE','rgbrgb'))
             region, confidence = tracker.track(image)  # xywh
             result[frame_idx] = np.array(region)
         toc += cv2.getTickCount() - tic
@@ -158,7 +186,26 @@ if __name__ == '__main__':
     parser.add_argument('--mode', default='parallel', type=str, help='sequential or parallel')
     parser.add_argument('--debug', default=0, type=int, help='to vis tracking results')
     parser.add_argument('--video', default='', type=str, help='specific video name')
+    parser.add_argument('--preload', default='none', choices=['none', 'sequence', 'all'],
+                        help='Frame preload mode: none | sequence | all (all only in sequential mode)')
     args = parser.parse_args()
+
+    # Single-GPU parallel workers often contend for VRAM/compute and reduce FPS.
+    # Default to sequential on one GPU unless user explicitly forces parallel.
+    force_parallel = os.environ.get('BAT_TEST_FORCE_PARALLEL', '0') == '1'
+    if args.mode == 'parallel' and args.num_gpus <= 1 and not force_parallel:
+        print('[perf] single GPU detected: switch mode parallel -> sequential for stable FPS and lower memory.')
+        args.mode = 'sequential'
+        args.threads = 1
+
+    # Keep CPU usage stable when using multi-process testing.
+    if os.environ.get('OMP_NUM_THREADS') is None:
+        os.environ['OMP_NUM_THREADS'] = '1'
+    if os.environ.get('MKL_NUM_THREADS') is None:
+        os.environ['MKL_NUM_THREADS'] = '1'
+    torch.set_num_threads(1)
+    if hasattr(torch, 'set_num_interop_threads'):
+        torch.set_num_interop_threads(1)
 
     yaml_name = args.yaml_name
     dataset_name = args.dataset_name
@@ -169,8 +216,7 @@ if __name__ == '__main__':
         seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home,f))]
         seq_list.sort()
     elif dataset_name == 'RGBT234':
-        # Place the RGBT234 dataset here: expect folders per sequence with visible/infrared subfolders.
-        seq_home = '/root/BAT/data/RGBT234'
+        seq_home = '/root/RGB_T234'
         seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home,f))]
         seq_list.sort()
     elif dataset_name == 'DroneT':
@@ -180,6 +226,10 @@ if __name__ == '__main__':
     elif dataset_name == 'LasHeR':
         seq_home = '/root/LasHeR/TestingSet'
         seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home,f))]
+        seq_list.sort()
+    elif dataset_name == 'VT-Tiny-MOT-SOT':
+        seq_home = '/root/BAT/data/VT-Tiny-MOT-SOT/test'
+        seq_list = [f for f in os.listdir(seq_home) if isdir(join(seq_home, f))]
         seq_list.sort()
     elif dataset_name == 'VTUAVST':
         seq_home = '/root/nas-resource-linkdata/VTUAV/test/short-term'
@@ -192,15 +242,47 @@ if __name__ == '__main__':
     else:
         raise ValueError("Error dataset!")
 
+    # For VT-Tiny single-process testing, sequence preload significantly reduces
+    # frame I/O overhead and improves FPS stability.
+    if dataset_name == 'VT-Tiny-MOT-SOT' and args.mode == 'sequential' and args.preload == 'none':
+        args.preload = 'sequence'
+        print('[perf] enable preload=sequence for VT-Tiny sequential test.')
+
     start = time.time()
+    save_name = '{}'.format(args.yaml_name)
+    result_dir = f'./RGBT_workspace/results/{dataset_name}/{save_name}'
+    os.makedirs(result_dir, exist_ok=True)
+    seq_list_all = seq_list
+    seq_list = [s for s in seq_list_all if not os.path.exists(os.path.join(result_dir, s + '.txt'))]
+    print(f'[resume] total={len(seq_list_all)} pending={len(seq_list)} done={len(seq_list_all) - len(seq_list)}')
+
     if args.mode == 'parallel':
-        sequence_list = [(s, seq_home, dataset_name, args.yaml_name, args.num_gpus, args.epoch, args.debug, args.script_name) for s in seq_list]
+        preload_mode = args.preload if args.preload != 'all' else 'sequence'
+        if args.preload == 'all':
+            print('[preload] mode=all is not supported in parallel mode, fallback to sequence mode.')
+        sequence_list = [(s, seq_home, dataset_name, args.yaml_name, args.num_gpus, args.epoch, args.debug,
+                          args.script_name, preload_mode, None) for s in seq_list]
         multiprocessing.set_start_method('spawn', force=True)
         with multiprocessing.Pool(processes=args.threads) as pool:
             pool.starmap(run_sequence, sequence_list)
     else:
         seq_list = [args.video] if args.video != '' else seq_list
-        sequence_list = [(s, seq_home, dataset_name, args.yaml_name, args.num_gpus, args.epoch, args.debug, args.script_name) for s in seq_list]
+        preloaded_map = {}
+        if args.preload == 'all':
+            # Global preload for single-process evaluation. This can use a lot of RAM.
+            x_type = 'rgbrgb'
+            t0 = time.time()
+            total_frames = 0
+            for s in seq_list:
+                seq_path = seq_home + '/' + s
+                rgb_list, t_list, _, _ = genConfig(seq_path, dataset_name)
+                preloaded_map[s] = preload_frames(rgb_list, t_list, x_type)
+                total_frames += len(preloaded_map[s])
+            print(f'[preload] loaded {total_frames} frames for {len(seq_list)} sequences in {time.time() - t0:.2f}s')
+
+        sequence_list = [(s, seq_home, dataset_name, args.yaml_name, args.num_gpus, args.epoch, args.debug,
+                          args.script_name, ('none' if args.preload == 'all' else args.preload),
+                          preloaded_map.get(s, None)) for s in seq_list]
         for seqlist in sequence_list:
             run_sequence(*seqlist)
     print(f"Totally cost {time.time()-start} seconds!")

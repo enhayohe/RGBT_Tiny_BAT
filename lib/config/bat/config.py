@@ -28,6 +28,9 @@ cfg.MODEL.BACKBONE.CE_LOC = []
 cfg.MODEL.BACKBONE.CE_KEEP_RATIO = []
 cfg.MODEL.BACKBONE.CE_TEMPLATE_RANGE = 'ALL'  # choose between ALL, CTR_POINT, CTR_REC, GT_BOX
 
+cfg.MODEL.ADAPTER = edict()
+cfg.MODEL.ADAPTER.GATE_WARMUP_EPOCHS = 5
+
 # MODEL.HEAD
 cfg.MODEL.HEAD = edict()
 cfg.MODEL.HEAD.TYPE = "CENTER"
@@ -60,6 +63,9 @@ cfg.TRAIN.SAVE_LAST_N_EPOCH = 1 # besides, last n epoch model will be saved
 cfg.TRAIN.CE_START_EPOCH = 20  # candidate elimination start epoch
 cfg.TRAIN.CE_WARM_EPOCH = 80  # candidate elimination warm up epoch
 cfg.TRAIN.DROP_PATH_RATE = 0.1  # drop path rate for ViT backbone
+cfg.TRAIN.GATE_REG_WEIGHT = 0.0
+cfg.TRAIN.GATE_LR_MULT = 2.0
+cfg.TRAIN.GATE_WEIGHT_DECAY = 0.0
 
 # TRAIN.SCHEDULER
 cfg.TRAIN.SCHEDULER = edict()

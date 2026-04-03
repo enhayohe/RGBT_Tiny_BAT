@@ -41,11 +41,13 @@ class BATrack(nn.Module):
                 ce_template_mask=None,
                 ce_keep_rate=None,
                 return_last_attn=False,
+            epoch=None,
                 ):
         x, aux_dict = self.backbone(z=template, x=search,
                                     ce_template_mask=ce_template_mask,
                                     ce_keep_rate=ce_keep_rate,
-                                    return_last_attn=return_last_attn, )
+                        return_last_attn=return_last_attn,
+                        epoch=epoch)
 
         # Forward head
         feat_last = x
@@ -119,7 +121,8 @@ def build_batrack(cfg, training=True):
                                            search_size=to_2tuple(cfg.DATA.SEARCH.SIZE),
                                            template_size=to_2tuple(cfg.DATA.TEMPLATE.SIZE),
                                            new_patch_size=cfg.MODEL.BACKBONE.STRIDE,
-                                           adapter_type=cfg.TRAIN.PROMPT.TYPE
+                                           adapter_type=cfg.TRAIN.PROMPT.TYPE,
+                                           adapter_gate_warmup_epochs=cfg.MODEL.ADAPTER.GATE_WARMUP_EPOCHS
                                            )
         hidden_dim = backbone.embed_dim
         patch_start_index = 1
